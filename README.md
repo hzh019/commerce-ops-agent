@@ -19,6 +19,19 @@
 
 ---
 
+## 交互式看板实拍预览
+
+### 1. 经营大盘总览、双口径汇率与 Top 12 中文类目诊断
+![经营大盘总览与类目诊断](docs/showcase/tab1_overview.png)
+
+### 2. B 端商家五档健康度气泡图与 15% 曝光重分配收益仿真器
+![B端商家分层气泡图与流量扶持仿真](docs/showcase/tab2_merchant_strategy.png)
+
+### 3. 爬虫连接池性能优化（-59.6%）与 28 题 Text-to-SQL Eval 评测对比
+![爬虫性能监控与Text-to-SQL评测对比](docs/showcase/tab4_crawler_eval.png)
+
+---
+
 ## 系统架构
 
 ```mermaid
