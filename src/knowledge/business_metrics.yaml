@@ -1,0 +1,193 @@
+version: "1.0"
+domain: "跨境与平台电商全链路经营及 B 端商家增长分析（Olist 真实数仓 + 外部爬取行情）"
+currency_note: >
+  原始交易金额单位为巴西雷亚尔（BRL），数仓在 DWD/ADS 层已通过外部合规采集的汇率表提供双口径人民币（CNY）换算：
+  1) live 口径（实时抓取汇率，用于当前人民币体量感视角）；
+  2) hist 口径（2016-2018 交易期历史锚点汇率 1.95，用于还原历史真实购买力、防止跨期贬值失真）。
+
+global_rules:
+  - id: "rule_anti_fanout"
+    title: "严禁直接多表关联原始 ODS 明细防扇出"
+    detail: >
+      原始 ods_orders / ods_order_items / ods_order_payments / ods_order_reviews 存在 1 对多关系，
+      直接 JOIN 会导致实付总额虚增 +28.23%、商品总额虚增 +4.50%。
+      所有订单级汇总必须优先查 ads_monthly_metrics 或 dwd_order_wide（严格 1 行 1 单）；
+      商品/类目/商家明细查询必须查 ads_category_metrics、ads_merchant_health 或 dwd_order_item_wide。
+  - id: "rule_unique_buyer"
+    title: "用户去重与复购率必须使用 customer_unique_id"
+    detail: >
+      customer_id 为订单级映射 ID（每下一单生成新 ID，99,441 条全唯一），
+      customer_unique_id 才是真实自然人 ID（96,096 人）。任何复购率、去重买家数计算严禁使用 customer_id。
+  - id: "rule_valid_fulfillment"
+    title: "履约时长与准时率必须限定 is_fulfillment_time_valid = 1"
+    detail: >
+      已送达订单中存在 8 单缺失签收时间、23 单签收早于发货、165 单交付物流早于下单等时间倒挂脏数据。
+      计算平均履约时长、准时率、延迟率时必须加条件 is_fulfillment_time_valid = 1，隔离脏时效但不丢弃合法成交额。
+  - id: "rule_delivered_default"
+    title: "经营业绩默认按已送达（delivered）有效口径统计"
+    detail: >
+      除非用户明确询问“下单总额/广义 GMV/全状态订单/取消率”，否则默认口径均以 order_status = 'delivered' 统计。
+
+metrics:
+  - id: "gross_gmv_brl"
+    name: "下单GMV（广义成交额）"
+    aliases: ["广义GMV", "全状态GMV", "下单总额", "下单金额", "总支付额", "gross gmv", "total gmv"]
+    category: "交易规模"
+    unit: "BRL"
+    definition: "包含全部订单状态（已送达、运输中、已取消、处理中等）的买家实付总额，衡量平台流量与下单需求总盘子。"
+    formula: "SUM(dwd_order_wide.payment_brl) 或 SUM(ads_monthly_metrics.gross_gmv_brl)"
+    recommended_table: "ads_monthly_metrics / dwd_order_wide"
+    sql_snippet: "ROUND(SUM(gross_gmv_brl), 2) AS gross_gmv_brl"
+    pitfalls: "不可直接对 dwd_order_item_wide 求和计算实付总额，避免多件商品行重复累加订单支付额。"
+
+  - id: "delivered_gmv_brl"
+    name: "有效成交额（已送达GMV）"
+    aliases: ["有效GMV", "已送达GMV", "成交额", "销售额", "GMV", "营收", "净GMV", "delivered gmv"]
+    category: "交易规模"
+    unit: "BRL（含双口径 CNY）"
+    definition: "订单状态为 delivered（客户已签收）的实付成交总额，是平台经营复盘、类目排行与环比分析的默认核心成交口径。"
+    formula: "SUM(CASE WHEN order_status = 'delivered' THEN payment_brl ELSE 0 END)"
+    recommended_table: "ads_monthly_metrics / dwd_order_wide / ads_category_metrics"
+    sql_snippet: "ROUND(SUM(delivered_gmv_brl), 2) AS delivered_gmv_brl"
+    pitfalls: "月度汇总表直接取 delivered_gmv_brl；注意 ads_category_metrics.gmv_brl 为类目维度 price_brl + freight_brl，ads_merchant_health.gmv_brl 为商家纯商品额 SUM(price_brl)。"
+
+  - id: "delivered_item_price_brl"
+    name: "纯商品成交额（不含运费）"
+    aliases: ["纯商品额", "商品货值", "不含运费销售额", "商品销售额", "item price", "净货值"]
+    category: "交易规模"
+    unit: "BRL"
+    definition: "已送达订单中剔除物流运费后的纯商品货值总额，用于评估商家真实商品营收、毛利空间与价格竞争力。"
+    formula: "SUM(item_price_brl) WHERE order_status = 'delivered'"
+    recommended_table: "ads_monthly_metrics / dwd_order_wide / ads_merchant_health"
+    sql_snippet: "ROUND(SUM(delivered_item_price_brl), 2) AS delivered_item_price_brl"
+    pitfalls: "在巴西跨州电商场景中运费占比高达 14.26%，评估商品定价和商家价格力时必须剥离运费干扰。"
+
+  - id: "freight_ratio"
+    name: "运费占比"
+    aliases: ["物流成本占比", "运费率", "邮费占比", "运费比例", "freight ratio"]
+    category: "履约与成本"
+    unit: "比例（0~1）"
+    definition: "物流运费占“商品货值 + 运费”总成本的比例，反映跨州物流负担与商品重泡比，全平台均值约 14.26%。"
+    formula: "SUM(freight_brl) / NULLIF(SUM(item_price_brl + freight_brl), 0)"
+    recommended_table: "ads_monthly_metrics / ads_category_metrics / dwd_order_wide"
+    sql_snippet: "ROUND(SUM(freight_brl) / NULLIF(SUM(item_price_brl + freight_brl), 0), 4) AS freight_ratio"
+    pitfalls: "分母是商品价+运费（item_price_brl + freight_brl），严禁除以 0，必须使用 NULLIF 保护。"
+
+  - id: "aov_brl"
+    name: "客单价（AOV）"
+    aliases: ["笔单价", "平均订单金额", "平均客单价", "AOV", "单均金额"]
+    category: "交易效率"
+    unit: "BRL / 单"
+    definition: "已送达订单的平均每单实付金额，反映平台整体或各月/各渠道消费能力。"
+    formula: "delivered_gmv_brl / NULLIF(delivered_orders, 0)"
+    recommended_table: "ads_monthly_metrics / dwd_order_wide"
+    sql_snippet: "ROUND(SUM(payment_brl) / NULLIF(COUNT(*), 0), 2) AS aov_brl"
+    pitfalls: "必须按订单粒度（dwd_order_wide）求均值，不可按明细表（dwd_order_item_wide）行数做分母，否则件单价会混同客单价。"
+
+  - id: "repeat_purchase_rate"
+    name: "自然人去重复购率"
+    aliases: ["复购率", "老客占比", "回头客比例", "重复购买率", "repeat rate", "repeat purchase"]
+    category: "用户留存"
+    unit: "比例（0~1）"
+    definition: "已送达买家中历史累计下单 >= 2 单（或在当月多次下单/此前曾下单）的真实自然人占比，严格以 customer_unique_id 去重。"
+    formula: "repeat_buyers * 1.0 / NULLIF(unique_buyers, 0)（按 customer_unique_id 分组统计）"
+    recommended_table: "ads_monthly_metrics / dwd_order_wide / ads_merchant_health"
+    sql_snippet: "ROUND(repeat_buyers * 1.0 / NULLIF(unique_buyers, 0), 4) AS repeat_purchase_rate"
+    pitfalls: "严禁使用 customer_id 计算复购率！Olist 中每单分配新 customer_id，用错会导致复购率恒为 0%。"
+
+  - id: "on_time_rate"
+    name: "履约准时率"
+    aliases: ["准时送达率", "按时送达率", "物流准时率", "履约率", "延迟率", "逾期率", "on time rate", "late rate"]
+    category: "物流履约"
+    unit: "比例（0~1）"
+    definition: "实际签收时间不晚于平台承诺预计送达时间的订单占比（1 - late_rate）。必须限定 is_fulfillment_time_valid = 1 剔除时间倒挂和缺签收脏数据。"
+    formula: "AVG(CASE WHEN is_fulfillment_time_valid = 1 THEN 1.0 - is_late_delivery END)"
+    recommended_table: "ads_monthly_metrics / ads_category_metrics / ads_merchant_health / dwd_order_wide"
+    sql_snippet: "ROUND(AVG(CASE WHEN is_fulfillment_time_valid = 1 THEN 1.0 - is_late_delivery END), 4) AS on_time_rate"
+    pitfalls: "严禁不加 is_fulfillment_time_valid = 1 直接统计签收时间差，避免 196 条时间异常脏单污染准时率。"
+
+  - id: "avg_delivery_days"
+    name: "平均履约时长（送达天数）"
+    aliases: ["履约天数", "送达天数", "配送时长", "物流时效", "发货到签收天数", "delivery days"]
+    category: "物流履约"
+    unit: "天"
+    definition: "从买家下单到客户实际签收的平均耗时（天），仅在 is_fulfillment_time_valid = 1 的有效履约样本上计算，全平台均值约 12.56 天。"
+    formula: "AVG(CASE WHEN is_fulfillment_time_valid = 1 THEN delivery_days END)"
+    recommended_table: "ads_monthly_metrics / ads_merchant_health / dwd_order_wide"
+    sql_snippet: "ROUND(AVG(CASE WHEN is_fulfillment_time_valid = 1 THEN delivery_days END), 2) AS avg_delivery_days"
+    pitfalls: "无效履约单的 delivery_days 为 NULL，仍应显式带 is_fulfillment_time_valid = 1 保证口径清晰可审计。"
+
+  - id: "review_reputation"
+    name: "用户评价均分与差评率"
+    aliases: ["好评率", "差评率", "平均评分", "满意度", "口碑评分", "星级评分", "review score", "low score rate"]
+    category: "用户口碑"
+    unit: "分（1~5）/ 比例（0~1）"
+    definition: "买家 1~5 星评分均值（全平台约 4.086）及低分差评率（review_score <= 2 占比），DWD 层已按 order_id 聚合消除一单多评重复。"
+    formula: "AVG(review_score) 与 AVG(CASE WHEN review_score <= 2 THEN 1.0 ELSE 0.0 END)"
+    recommended_table: "ads_monthly_metrics / ads_category_metrics / ads_merchant_health / dwd_order_wide"
+    sql_snippet: "ROUND(AVG(review_score), 3) AS avg_review_score"
+    pitfalls: "原始 ods_order_reviews 存在 814 条重复 review_id 及一单多评，查询评分必须走 DWD/ADS 表。"
+
+  - id: "merchant_price_index"
+    name: "商家价格力指数"
+    aliases: ["价格力", "价格指数", "溢价指数", "性价比指数", "定价水平", "价格虚高", "price index"]
+    category: "B端商家治理"
+    unit: "比值（1.0 为类目中位价）"
+    definition: "商家纯商品均价除以主营类目中位价（avg_price_brl / category_median_price_brl）。小于 1.0 表示低于类目中位价具性价比优势；大于 1.35 表示明显价格虚高，是判定“B_价格虚高待调价”的关键信号。"
+    formula: "avg_price_brl / NULLIF(category_median_price_brl, 0)"
+    recommended_table: "ads_merchant_health"
+    sql_snippet: "price_index, avg_price_brl, category_median_price_brl"
+    pitfalls: "必须使用剔除运费后的纯商品价计算，防止跨州运费掩盖真实商品定价。"
+
+  - id: "merchant_growth_potential_score"
+    name: "商家综合增长潜力分"
+    aliases: ["增长潜力分", "商家综合分", "商家健康分", "三维评分", "潜力得分", "growth potential score"]
+    category: "B端商家治理"
+    unit: "分（0~100）"
+    definition: "融合履约效率分（40%）、口碑热度分（35%）与价格力分（25%）的 B 端商家综合评估得分，用于流量扶持排序与运营资源倾斜。"
+    formula: "fulfillment_score * 0.40 + reputation_score * 0.35 + price_power_score * 0.25"
+    recommended_table: "ads_merchant_health"
+    sql_snippet: "growth_potential_score, fulfillment_score, reputation_score, price_power_score"
+    pitfalls: "单看综合分可能忽略体量门槛，筛选扶持名单时建议结合 merchant_tier 与 delivered_orders 过滤冷启动小样本波动。"
+
+  - id: "merchant_tier"
+    name: "B端商家五档分层机制"
+    aliases: ["商家分层", "商家分级", "头部标杆", "高潜待扶持", "价格虚高待调价", "履约风险预警", "长尾冷启观察", "merchant tier"]
+    category: "B端商家治理"
+    unit: "枚举标签"
+    definition: >
+      基于成交规模、履约准时率、差评率、评分与价格力指数将 B 端商家划分为 5 档：
+      1) D_长尾冷启观察：delivered_orders < 10；
+      2) C_履约风险预警：on_time_rate < 0.85 OR low_score_rate > 0.20；
+      3) S_头部标杆：delivered_orders >= 80 AND on_time_rate >= 0.90 AND avg_review_score >= 4.0；
+      4) A_高潜待扶持：on_time_rate >= 0.90 AND avg_review_score >= 4.1 AND price_index <= 1.35；
+      5) B_价格虚高待调价：其余履约和评分达标但定价偏高或规模待突破商家。
+    formula: "ads_merchant_health.merchant_tier"
+    recommended_table: "ads_merchant_health"
+    sql_snippet: "merchant_tier, COUNT(*) AS seller_cnt, ROUND(SUM(gmv_brl), 2) AS tier_gmv_brl"
+    pitfalls: "过滤特定分层时必须使用精确枚举中文值，如 merchant_tier = 'A_高潜待扶持'，不可随意简写。"
+
+  - id: "dual_fx_cny_conversion"
+    name: "双口径人民币汇率换算"
+    aliases: ["汇率换算", "人民币GMV", "双口径汇率", "实时汇率", "历史汇率", "CNY", "BRL换算", "fx rate"]
+    category: "跨币种与外部数据"
+    unit: "CNY / 汇率比值"
+    definition: >
+      针对巴西雷亚尔（BRL）相对人民币跨期汇率波动，数仓同步落库两套 CNY 字段：
+      1) *_cny_live：采用实时爬取汇率（BRL_TO_CNY_LIVE），直观呈现按当下汇率折算的人民币规模；
+      2) *_cny_hist：采用 Olist 交易期（2016-2018）历史锚点汇率（BRL_TO_CNY_HIST_2017_2018 = 1.95），还原当年真实经营体量。
+    formula: "payment_brl * rate(BRL_TO_CNY_LIVE) 与 payment_brl * rate(BRL_TO_CNY_HIST_2017_2018)"
+    recommended_table: "ads_monthly_metrics / dwd_order_wide / ods_crawled_fx_rates"
+    sql_snippet: "delivered_gmv_brl, delivered_gmv_cny_live, delivered_gmv_cny_hist"
+    pitfalls: "对外汇报人民币 GMV 时建议同时展示 live 与 hist 双口径并注明汇率来源，避免被质疑跨期货币失真。"
+
+  - id: "crawled_market_benchmark"
+    name: "外部爬取商品行情监控指标"
+    aliases: ["外部行情", "爬虫商品", "竞品价格", "外部商品", "市场行情", "books行情", "crawled products"]
+    category: "跨币种与外部数据"
+    unit: "GBP / CNY / 星级（1~5）"
+    definition: "通过合规分页爬虫增量采集并经 SHA-256 去重入库的海外公开电商商品行情，自动关联实时交叉汇率换算为人民币价格（price_cny），用于监控外币价格带、星级分布与库存状态。"
+    formula: "ods_crawled_market_products 中的 price_raw, price_cny, rating, in_stock"
+    recommended_table: "ods_crawled_market_products / ods_crawled_fx_rates"
+    sql_snippet: "rating, COUNT(*) AS product_cnt, ROUND(AVG(price_cny), 2) AS avg_price_cny"
+    pitfalls: "该表为外部独立行情表，与 Olist 内部商品无外键关联，切勿用 product_key 去 JOIN dwd_order_item_wide。"

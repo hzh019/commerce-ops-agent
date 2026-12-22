@@ -1,0 +1,188 @@
+version: "1.0"
+database_engine: "DuckDB"
+warehouse_path: "data/warehouse.duckdb"
+
+global_constraints:
+  - "优先使用 ADS 层宽表（ads_monthly_metrics / ads_category_metrics / ads_merchant_health）回答汇总、排行与商家治理问题。"
+  - "需要按买家州、支付方式、日期或自然人去重下钻时使用 DWD 层宽表（dwd_order_wide / dwd_order_item_wide）。"
+  - "除外部爬虫采集表（ods_crawled_fx_rates / ods_crawled_market_products）外，严禁直接 JOIN 原始 Olist ODS 明细表（ods_orders / ods_order_items / ods_order_payments / ods_order_reviews），以彻底规避 1 对多扇出导致实付金额虚增 +28.23% 的经典 Bug。"
+  - "所有 DuckDB SQL 必须只读（仅 SELECT 或 WITH ... SELECT），建议使用 NULLIF 防止除零，使用 ROUND 保留合适小数位。"
+
+tables:
+  - table_name: "ads_monthly_metrics"
+    layer: "ADS"
+    primary_key: ["purchase_month"]
+    grain: "1 行 = 1 个自然月（格式如 '2018-05'）"
+    business_purpose: "月度全链路经营大盘趋势、环比分析（LAG 窗口函数）、自然人复购率、客单价、运费占比、履约准时率与评分走势。"
+    anti_fanout_rules: "已按自然月预聚合且复购基于 customer_unique_id、履约基于 is_fulfillment_time_valid=1，可直接查无需回连 DWD/ODS。"
+    columns:
+      - {name: "purchase_month", type: "VARCHAR", desc: "下单月份（主键，格式 YYYY-MM，如 '2018-05'）"}
+      - {name: "total_orders", type: "BIGINT", desc: "当月全状态总下单数"}
+      - {name: "delivered_orders", type: "BIGINT", desc: "当月已送达（delivered）有效订单数"}
+      - {name: "unique_buyers", type: "BIGINT", desc: "当月已送达自然人去重买家数（按 customer_unique_id）"}
+      - {name: "repeat_buyers", type: "BIGINT", desc: "当月复购自然人数（历史曾购买或当月下单 >= 2 单）"}
+      - {name: "repeat_purchase_rate", type: "DOUBLE", desc: "当月自然人复购率（repeat_buyers / unique_buyers）"}
+      - {name: "gross_gmv_brl", type: "DOUBLE", desc: "当月全状态下单实付总额（BRL，广义 GMV）"}
+      - {name: "delivered_gmv_brl", type: "DOUBLE", desc: "当月已送达实付总额（BRL，有效 GMV）"}
+      - {name: "delivered_gmv_cny_live", type: "DOUBLE", desc: "当月有效 GMV（实时汇率折算人民币 CNY）"}
+      - {name: "delivered_gmv_cny_hist", type: "DOUBLE", desc: "当月有效 GMV（2016-2018 历史锚点汇率折算人民币 CNY）"}
+      - {name: "delivered_item_price_brl", type: "DOUBLE", desc: "当月已送达纯商品货值（BRL，不含运费）"}
+      - {name: "delivered_freight_brl", type: "DOUBLE", desc: "当月已送达物流运费总额（BRL）"}
+      - {name: "freight_ratio", type: "DOUBLE", desc: "当月运费占比（运费 / (商品额 + 运费)）"}
+      - {name: "aov_brl", type: "DOUBLE", desc: "当月已送达客单价（BRL/单）"}
+      - {name: "valid_fulfillment_orders", type: "BIGINT", desc: "当月履约时间戳合法的有效样本订单数"}
+      - {name: "avg_delivery_days", type: "DOUBLE", desc: "当月平均履约送达天数（仅统计合法样本）"}
+      - {name: "on_time_rate", type: "DOUBLE", desc: "当月履约准时率（仅统计合法样本）"}
+      - {name: "late_rate", type: "DOUBLE", desc: "当月履约延迟率（1 - on_time_rate）"}
+      - {name: "avg_review_score", type: "DOUBLE", desc: "当月已送达订单平均用户评分（1~5 星）"}
+
+  - table_name: "ads_category_metrics"
+    layer: "ADS"
+    primary_key: ["category_cn"]
+    grain: "1 行 = 1 个中文标准商品类目（仅统计已送达订单）"
+    business_purpose: "类目销售排行、帕累托集中度分析、类目均价与中位价、运费占比痛点、履约准时率与口碑对比。"
+    anti_fanout_rules: "已补齐翻译维表缺失的孤儿类目（如 游戏电脑、便携厨电）并剔除非 delivered 订单，可直接查询。"
+    columns:
+      - {name: "category_cn", type: "VARCHAR", desc: "中文标准类目名（主键，如 '美妆个护'、'家纺卫浴'、'电脑配件'）"}
+      - {name: "category_en", type: "VARCHAR", desc: "英文标准类目名（如 'health_beauty'）"}
+      - {name: "delivered_orders", type: "BIGINT", desc: "该类目涉及的已送达去重订单数"}
+      - {name: "item_sold_cnt", type: "BIGINT", desc: "该类目已送达商品销售件数"}
+      - {name: "seller_cnt", type: "BIGINT", desc: "该类目活跃 B 端商家数"}
+      - {name: "gmv_brl", type: "DOUBLE", desc: "该类目已送达含运费交易额（BRL，SUM(price_brl + freight_brl)）"}
+      - {name: "gmv_cny_live", type: "DOUBLE", desc: "该类目已送达纯商品额实时汇率人民币（CNY）"}
+      - {name: "avg_price_brl", type: "DOUBLE", desc: "该类目商品均价（BRL，不含运费）"}
+      - {name: "median_price_brl", type: "DOUBLE", desc: "该类目商品中位价（BRL，不含运费，商家价格力对标基准）"}
+      - {name: "freight_ratio", type: "DOUBLE", desc: "该类目运费占比"}
+      - {name: "on_time_rate", type: "DOUBLE", desc: "该类目有效履约准时率"}
+      - {name: "avg_review_score", type: "DOUBLE", desc: "该类目平均用户评分（1~5 星）"}
+
+  - table_name: "ads_merchant_health"
+    layer: "ADS"
+    primary_key: ["seller_id"]
+    grain: "1 行 = 1 家有已送达订单的 B 端商家"
+    business_purpose: "B 端商家健康度评估、履约×价格力×口碑三维打分、五档分层运营（流量扶持名单/调价名单/履约风控预警）。"
+    anti_fanout_rules: "单商家单行宽表；merchant_tier 严格取以下 5 个枚举值：'S_头部标杆'、'A_高潜待扶持'、'B_价格虚高待调价'、'C_履约风险预警'、'D_长尾冷启观察'。"
+    columns:
+      - {name: "seller_id", type: "VARCHAR", desc: "B 端商家唯一 ID（主键）"}
+      - {name: "seller_state", type: "VARCHAR", desc: "商家所在巴西州缩写（如 'SP'、'RJ'、'MG'）"}
+      - {name: "seller_city", type: "VARCHAR", desc: "商家所在城市"}
+      - {name: "primary_category_cn", type: "VARCHAR", desc: "商家主营中文类目（按销量最高判定）"}
+      - {name: "delivered_orders", type: "BIGINT", desc: "商家已送达去重订单数"}
+      - {name: "item_sold_cnt", type: "BIGINT", desc: "商家已送达商品总件数"}
+      - {name: "gmv_brl", type: "DOUBLE", desc: "商家已送达纯商品成交额（BRL，不含运费）"}
+      - {name: "gmv_cny_live", type: "DOUBLE", desc: "商家已送达纯商品额实时汇率人民币（CNY）"}
+      - {name: "avg_price_brl", type: "DOUBLE", desc: "商家纯商品件均价（BRL）"}
+      - {name: "category_median_price_brl", type: "DOUBLE", desc: "商家主营类目中位价（BRL）"}
+      - {name: "price_index", type: "DOUBLE", desc: "商家价格力指数（avg_price_brl / category_median_price_brl，<=1.0 更具性价比）"}
+      - {name: "valid_fulfillment_orders", type: "BIGINT", desc: "商家履约时间合法的明细件数"}
+      - {name: "avg_delivery_days", type: "DOUBLE", desc: "商家平均履约送达天数"}
+      - {name: "on_time_rate", type: "DOUBLE", desc: "商家履约准时率"}
+      - {name: "avg_review_score", type: "DOUBLE", desc: "商家平均用户评分（1~5 星）"}
+      - {name: "low_score_rate", type: "DOUBLE", desc: "商家差评率（评分 <= 2 星占比）"}
+      - {name: "repeat_buyer_rate", type: "DOUBLE", desc: "商家店内自然人复购率（按 customer_unique_id）"}
+      - {name: "fulfillment_score", type: "DOUBLE", desc: "履约效率分（0~100）"}
+      - {name: "price_power_score", type: "DOUBLE", desc: "价格力分（0~100）"}
+      - {name: "reputation_score", type: "DOUBLE", desc: "口碑热度分（0~100）"}
+      - {name: "growth_potential_score", type: "DOUBLE", desc: "综合增长潜力分（0~100，履约40%+口碑35%+价格力25%）"}
+      - {name: "merchant_tier", type: "VARCHAR", desc: "商家五档分层枚举：'S_头部标杆'/'A_高潜待扶持'/'B_价格虚高待调价'/'C_履约风险预警'/'D_长尾冷启观察'"}
+
+  - table_name: "dwd_order_wide"
+    layer: "DWD"
+    primary_key: ["order_id"]
+    grain: "严格 1 行 = 1 笔订单（共 99,441 行，已预聚合明细/支付/评价彻底消除扇出）"
+    business_purpose: "订单状态分布、支付方式分析、买家所在州/城市下钻、跨期自定义时间范围聚合、自然人全生命周期复购追踪。"
+    anti_fanout_rules: "本表严格 1 行 1 单，禁止再与 ods_order_items 或 ods_order_payments 做未经聚合的 JOIN；统计履约指标必须加 is_fulfillment_time_valid = 1；统计用户去重必须用 customer_unique_id。"
+    columns:
+      - {name: "order_id", type: "VARCHAR", desc: "订单唯一 ID（主键）"}
+      - {name: "customer_id", type: "VARCHAR", desc: "订单级客户 ID（不可用于自然人复购统计！）"}
+      - {name: "customer_unique_id", type: "VARCHAR", desc: "真实自然人唯一 ID（用户去重与复购统计必用）"}
+      - {name: "customer_state", type: "VARCHAR", desc: "买家所在巴西州缩写（如 'SP'、'RJ'）"}
+      - {name: "customer_city", type: "VARCHAR", desc: "买家所在城市"}
+      - {name: "order_status", type: "VARCHAR", desc: "订单状态：delivered / shipped / canceled / unavailable / invoiced / processing / created / approved"}
+      - {name: "purchase_ts", type: "TIMESTAMP", desc: "下单时间戳"}
+      - {name: "purchase_date", type: "DATE", desc: "下单日期"}
+      - {name: "purchase_month", type: "VARCHAR", desc: "下单月份（YYYY-MM）"}
+      - {name: "approved_ts", type: "TIMESTAMP", desc: "订单支付审核时间戳"}
+      - {name: "delivered_carrier_ts", type: "TIMESTAMP", desc: "交付物流商时间戳"}
+      - {name: "delivered_customer_ts", type: "TIMESTAMP", desc: "客户实际签收时间戳"}
+      - {name: "estimated_delivery_ts", type: "TIMESTAMP", desc: "平台承诺预计送达时间戳"}
+      - {name: "item_cnt", type: "BIGINT", desc: "订单内商品件数"}
+      - {name: "item_price_brl", type: "DOUBLE", desc: "订单纯商品货值合计（BRL）"}
+      - {name: "freight_brl", type: "DOUBLE", desc: "订单运费合计（BRL）"}
+      - {name: "item_total_brl", type: "DOUBLE", desc: "订单商品+运费合计（BRL）"}
+      - {name: "payment_brl", type: "DOUBLE", desc: "订单买家实付总额（BRL，含拆分支付汇总）"}
+      - {name: "payment_cnt", type: "BIGINT", desc: "该订单拆分支付笔数"}
+      - {name: "primary_payment_type", type: "VARCHAR", desc: "主支付方式（credit_card / boleto / voucher / debit_card / unknown）"}
+      - {name: "payment_cny_live", type: "DOUBLE", desc: "实付总额实时汇率折算人民币（CNY）"}
+      - {name: "payment_cny_hist", type: "DOUBLE", desc: "实付总额历史锚点汇率折算人民币（CNY）"}
+      - {name: "item_price_cny_live", type: "DOUBLE", desc: "纯商品额实时汇率折算人民币（CNY）"}
+      - {name: "item_price_cny_hist", type: "DOUBLE", desc: "纯商品额历史锚点汇率折算人民币（CNY）"}
+      - {name: "review_score", type: "DOUBLE", desc: "订单评价均分（1~5 星，已按 order_id 去重）"}
+      - {name: "is_fulfillment_time_valid", type: "INTEGER", desc: "履约时间戳是否合法质量标旗（1=合法，0=缺失或时间倒挂）"}
+      - {name: "delivery_days", type: "DOUBLE", desc: "下单至签收耗时天数（仅 is_fulfillment_time_valid=1 有值，否则 NULL）"}
+      - {name: "is_late_delivery", type: "INTEGER", desc: "是否延迟送达（1=延迟，0=准时，仅合法样本有值）"}
+
+  - table_name: "dwd_order_item_wide"
+    layer: "DWD"
+    primary_key: ["order_id", "order_item_id"]
+    grain: "1 行 = 1 笔订单中的 1 件商品明细（共 112,650 行）"
+    business_purpose: "按州×类目交叉分析、跨州 vs 同州物流履约分析、商品与类目月度趋势、商家与类目细分下钻。"
+    anti_fanout_rules: "本表为商品明细粒度，1 单可能对应多行！统计订单数必须用 COUNT(DISTINCT order_id)，不可用 COUNT(*) 当作订单数；禁止直接把订单级金额字段重复求和。"
+    columns:
+      - {name: "order_id", type: "VARCHAR", desc: "订单 ID（联合主键之一）"}
+      - {name: "order_item_id", type: "INTEGER", desc: "单内商品序号（联合主键之一）"}
+      - {name: "product_id", type: "VARCHAR", desc: "商品唯一 ID"}
+      - {name: "seller_id", type: "VARCHAR", desc: "卖家唯一 ID"}
+      - {name: "seller_state", type: "VARCHAR", desc: "卖家所在巴西州缩写"}
+      - {name: "seller_city", type: "VARCHAR", desc: "卖家所在城市"}
+      - {name: "customer_unique_id", type: "VARCHAR", desc: "买家真实自然人唯一 ID"}
+      - {name: "customer_state", type: "VARCHAR", desc: "买家所在巴西州缩写"}
+      - {name: "order_status", type: "VARCHAR", desc: "所属订单状态"}
+      - {name: "purchase_date", type: "DATE", desc: "下单日期"}
+      - {name: "purchase_month", type: "VARCHAR", desc: "下单月份（YYYY-MM）"}
+      - {name: "category_pt", type: "VARCHAR", desc: "原始葡语类目名"}
+      - {name: "category_en", type: "VARCHAR", desc: "标准英文类目名（已修复 2 个孤儿类目）"}
+      - {name: "category_cn", type: "VARCHAR", desc: "标准中文类目名"}
+      - {name: "price_brl", type: "DOUBLE", desc: "单件商品纯售价（BRL）"}
+      - {name: "freight_brl", type: "DOUBLE", desc: "单件商品分摊运费（BRL）"}
+      - {name: "price_cny_live", type: "DOUBLE", desc: "单件商品实时汇率人民币价（CNY）"}
+      - {name: "price_cny_hist", type: "DOUBLE", desc: "单件商品历史锚点汇率人民币价（CNY）"}
+      - {name: "is_fulfillment_time_valid", type: "INTEGER", desc: "所属订单履约时间合法标旗（1/0）"}
+      - {name: "delivery_days", type: "DOUBLE", desc: "所属订单送达天数"}
+      - {name: "is_late_delivery", type: "INTEGER", desc: "所属订单是否延迟（1/0）"}
+      - {name: "review_score", type: "DOUBLE", desc: "所属订单评价均分"}
+
+  - table_name: "ods_crawled_fx_rates"
+    layer: "ODS"
+    primary_key: ["rate_code"]
+    grain: "1 行 = 1 条汇率基准记录（实时抓取 + 历史锚点）"
+    business_purpose: "查询当前实时汇率与 2016-2018 历史参考锚点汇率、核查汇率采集源与抓取时间、审计双口径折算差异。"
+    anti_fanout_rules: "独立维表，行数极少；若需关联交易表，需先通过 rate_code 精确过滤为单行标量，禁止无条件笛卡尔积。"
+    columns:
+      - {name: "rate_code", type: "VARCHAR", desc: "汇率代码主键（如 'BRL_TO_CNY_LIVE'、'BRL_TO_CNY_HIST_2017_2018'、'GBP_TO_CNY_LIVE'）"}
+      - {name: "base_currency", type: "VARCHAR", desc: "基准币种（如 'BRL'、'GBP'、'USD'）"}
+      - {name: "quote_currency", type: "VARCHAR", desc: "目标币种（如 'CNY'、'USD'）"}
+      - {name: "rate", type: "DOUBLE", desc: "汇率数值（1 单位基准币种可兑换的目标币种数）"}
+      - {name: "rate_type", type: "VARCHAR", desc: "汇率类型（'live' 实时 / 'historical_anchor' 历史锚点）"}
+      - {name: "source", type: "VARCHAR", desc: "采集来源（如 open.er-api.com / api.frankfurter.dev / olist_period_anchor）"}
+      - {name: "fetched_at_utc", type: "VARCHAR", desc: "UTC 抓取时间戳"}
+
+  - table_name: "ods_crawled_market_products"
+    layer: "ODS"
+    primary_key: ["product_key"]
+    grain: "1 行 = 1 个外部公开电商爬取商品（按 URL 哈希增量去重）"
+    business_purpose: "查询外部爬虫采集的商品价格带、星级分布、人民币折算均价、在库高性价比商品榜单及采集翻页覆盖度。"
+    anti_fanout_rules: "外部独立行情表，与 Olist 订单明细表无主键关联关系，严禁与 dwd_order_item_wide 强行 JOIN。"
+    columns:
+      - {name: "product_key", type: "VARCHAR", desc: "规范化 URL 生成的 16 位确定性主键"}
+      - {name: "title", type: "VARCHAR", desc: "外部商品标题"}
+      - {name: "product_url", type: "VARCHAR", desc: "商品详情页 URL"}
+      - {name: "currency", type: "VARCHAR", desc: "原始标价币种（如 'GBP'）"}
+      - {name: "price_raw", type: "DOUBLE", desc: "原始外币价格"}
+      - {name: "price_cny", type: "DOUBLE", desc: "按实时汇率换算后的人民币价格（CNY）"}
+      - {name: "rating", type: "INTEGER", desc: "商品星级（1~5 星）"}
+      - {name: "in_stock", type: "BOOLEAN", desc: "是否在库可售（true/false）"}
+      - {name: "content_hash", type: "VARCHAR", desc: "标题+价格+星级+库存的内容指纹（用于增量变更检测）"}
+      - {name: "page_num", type: "INTEGER", desc: "采集来源分页页码"}
+      - {name: "first_seen_utc", type: "VARCHAR", desc: "首次抓取入库 UTC 时间"}
+      - {name: "last_updated_utc", type: "VARCHAR", desc: "最近一次更新 UTC 时间"}

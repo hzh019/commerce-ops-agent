@@ -1,0 +1,29 @@
+[project]
+name = "commerce-ops-agent"
+version = "0.1.0"
+description = "AI 驱动的电商全链路数据采集、分层数仓、Skill 化分析与 B 端增长策略系统"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb>=1.2.0",
+    "pandas>=2.2.0",
+    "pyyaml>=6.0.2",
+    "httpx>=0.28.0",
+    "requests>=2.32.3",
+    "beautifulsoup4>=4.12.3",
+    "pydantic>=2.10.0",
+    "python-dotenv>=1.0.1",
+    "rich>=13.9.0",
+    "openai>=1.60.0",
+    "streamlit>=1.42.0",
+    "plotly>=5.24.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

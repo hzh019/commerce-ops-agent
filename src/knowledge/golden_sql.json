@@ -1,0 +1,332 @@
+[
+  {
+    "id": "G01",
+    "question": "按月统计有效成交额（BRL与双口径人民币CNY）以及月环比增长率",
+    "question_variants": [
+      "各月GMV走势及环比增长率是多少",
+      "按月查看已送达销售额和月环比变化",
+      "每月成交额和双口径人民币环比趋势"
+    ],
+    "intent": "monthly_gmv_mom",
+    "tables": ["ads_monthly_metrics"],
+    "metrics": ["delivered_gmv_brl", "dual_fx_cny_conversion"],
+    "sql": "WITH base AS (\n    SELECT\n        purchase_month,\n        delivered_orders,\n        delivered_gmv_brl,\n        delivered_gmv_cny_live,\n        delivered_gmv_cny_hist,\n        LAG(delivered_gmv_brl) OVER (ORDER BY purchase_month) AS prev_month_gmv_brl\n    FROM ads_monthly_metrics\n    WHERE delivered_orders > 0\n)\nSELECT\n    purchase_month,\n    delivered_orders,\n    delivered_gmv_brl,\n    delivered_gmv_cny_live,\n    delivered_gmv_cny_hist,\n    ROUND((delivered_gmv_brl - prev_month_gmv_brl) / NULLIF(prev_month_gmv_brl, 0), 4) AS gmv_mom_growth\nFROM base\nORDER BY purchase_month DESC\nLIMIT 24",
+    "expected_notes": "直接读取 ADS 月度汇总表并用 LAG 窗口函数计算月度有效成交额环比（MoM），同时输出实时与历史双口径人民币 GMV。",
+    "slot_hints": {"limit_slot": true, "month_slot": true, "year_slot": true}
+  },
+  {
+    "id": "G02",
+    "question": "查看2018年各月履约准时率、平均送达天数和用户评分及其环比变化",
+    "question_variants": [
+      "2018年每月物流时效和履约准时率趋势",
+      "各月配送天数、延迟率和评分环比对比",
+      "按月看履约准时率与平均履约时长变化"
+    ],
+    "intent": "monthly_fulfillment_mom",
+    "tables": ["ads_monthly_metrics"],
+    "metrics": ["on_time_rate", "avg_delivery_days", "review_reputation"],
+    "sql": "WITH monthly_perf AS (\n    SELECT\n        purchase_month,\n        valid_fulfillment_orders,\n        avg_delivery_days,\n        on_time_rate,\n        late_rate,\n        avg_review_score,\n        LAG(on_time_rate) OVER (ORDER BY purchase_month) AS prev_on_time_rate\n    FROM ads_monthly_metrics\n    WHERE purchase_month LIKE '2018%'\n      AND valid_fulfillment_orders > 0\n)\nSELECT\n    purchase_month,\n    valid_fulfillment_orders,\n    avg_delivery_days,\n    on_time_rate,\n    ROUND(on_time_rate - prev_on_time_rate, 4) AS on_time_rate_mom_diff,\n    late_rate,\n    avg_review_score\nFROM monthly_perf\nORDER BY purchase_month ASC\nLIMIT 24",
+    "expected_notes": "基于 ads_monthly_metrics（已限定 is_fulfillment_time_valid=1）使用 LAG 计算 2018 年各月准时率环比差值，便于发现物流波峰期异常。",
+    "slot_hints": {"limit_slot": true, "month_slot": true, "year_slot": true}
+  },
+  {
+    "id": "G03",
+    "question": "统计各月自然人去重复购率、去重买家数和客单价趋势",
+    "question_variants": [
+      "每月复购率和客单价AOV是多少",
+      "按月查看老客复购比例与平均订单金额",
+      "自然人去重复购率月度变化情况"
+    ],
+    "intent": "monthly_repeat_and_aov",
+    "tables": ["ads_monthly_metrics"],
+    "metrics": ["repeat_purchase_rate", "aov_brl"],
+    "sql": "SELECT\n    purchase_month,\n    delivered_orders,\n    unique_buyers,\n    repeat_buyers,\n    repeat_purchase_rate,\n    aov_brl,\n    freight_ratio\nFROM ads_monthly_metrics\nWHERE delivered_orders > 0\nORDER BY purchase_month DESC\nLIMIT 24",
+    "expected_notes": "ads_monthly_metrics 已严格基于 customer_unique_id 计算自然人复购率，避免误用订单级 customer_id 导致复购率归零。",
+    "slot_hints": {"limit_slot": true, "month_slot": true, "year_slot": true}
+  },
+  {
+    "id": "G04",
+    "question": "汇总全平台核心经营大盘指标（总订单、有效成交额、纯商品额、运费占比、履约准时率与评分）",
+    "question_variants": [
+      "全平台整体经营概况和核心KPI汇总",
+      "大盘总GMV、纯商品销售额、运费占比和平均履约天数是多少",
+      "查看全量订单和有效成交额双口径人民币汇总"
+    ],
+    "intent": "platform_overview",
+    "tables": ["dwd_order_wide"],
+    "metrics": ["gross_gmv_brl", "delivered_gmv_brl", "delivered_item_price_brl", "freight_ratio", "on_time_rate", "dual_fx_cny_conversion"],
+    "sql": "SELECT\n    COUNT(*) AS total_orders,\n    SUM(CASE WHEN order_status = 'delivered' THEN 1 ELSE 0 END) AS delivered_orders,\n    COUNT(DISTINCT CASE WHEN order_status = 'delivered' THEN customer_unique_id END) AS unique_delivered_buyers,\n    ROUND(SUM(payment_brl), 2) AS gross_gmv_brl,\n    ROUND(SUM(CASE WHEN order_status = 'delivered' THEN payment_brl ELSE 0 END), 2) AS delivered_gmv_brl,\n    ROUND(SUM(CASE WHEN order_status = 'delivered' THEN payment_cny_live ELSE 0 END), 2) AS delivered_gmv_cny_live,\n    ROUND(SUM(CASE WHEN order_status = 'delivered' THEN payment_cny_hist ELSE 0 END), 2) AS delivered_gmv_cny_hist,\n    ROUND(SUM(CASE WHEN order_status = 'delivered' THEN item_price_brl ELSE 0 END), 2) AS delivered_item_price_brl,\n    ROUND(\n        SUM(CASE WHEN order_status = 'delivered' THEN freight_brl ELSE 0 END)\n        / NULLIF(SUM(CASE WHEN order_status = 'delivered' THEN item_price_brl + freight_brl ELSE 0 END), 0),\n        4\n    ) AS freight_ratio,\n    ROUND(AVG(CASE WHEN is_fulfillment_time_valid = 1 THEN delivery_days END), 2) AS avg_delivery_days,\n    ROUND(AVG(CASE WHEN is_fulfillment_time_valid = 1 THEN 1.0 - is_late_delivery END), 4) AS on_time_rate,\n    ROUND(AVG(CASE WHEN order_status = 'delivered' THEN review_score END), 3) AS avg_review_score\nFROM dwd_order_wide\nLIMIT 10",
+    "expected_notes": "基于 1 行 1 单的 dwd_order_wide 计算全平台无扇出大盘指标，履约指标严格限定 is_fulfillment_time_valid=1。",
+    "slot_hints": {"year_slot": true, "month_slot": true, "state_slot": true}
+  },
+  {
+    "id": "G05",
+    "question": "统计各订单状态的订单数量、占比和实付金额分布",
+    "question_variants": [
+      "不同订单状态各有多少单，取消订单占比多少",
+      "订单状态分布与广义GMV拆解",
+      "delivered、shipped、canceled 各状态订单数与金额占比"
+    ],
+    "intent": "order_status_breakdown",
+    "tables": ["dwd_order_wide"],
+    "metrics": ["gross_gmv_brl"],
+    "sql": "WITH status_agg AS (\n    SELECT\n        order_status,\n        COUNT(*) AS order_cnt,\n        ROUND(SUM(payment_brl), 2) AS payment_brl,\n        ROUND(SUM(payment_cny_live), 2) AS payment_cny_live\n    FROM dwd_order_wide\n    GROUP BY order_status\n)\nSELECT\n    order_status,\n    order_cnt,\n    ROUND(order_cnt * 1.0 / NULLIF(SUM(order_cnt) OVER (), 0), 4) AS order_share,\n    payment_brl,\n    ROUND(payment_brl / NULLIF(SUM(payment_brl) OVER (), 0), 4) AS gmv_share,\n    payment_cny_live\nFROM status_agg\nORDER BY order_cnt DESC\nLIMIT 20",
+    "expected_notes": "使用窗口函数 SUM() OVER () 计算各订单状态在全平台订单量和广义 GMV 中的占比。",
+    "slot_hints": {"limit_slot": true, "year_slot": true, "state_slot": true}
+  },
+  {
+    "id": "G06",
+    "question": "查询销售额排名前10的商品类目及其GMV占比和累计贡献率（帕累托分析）",
+    "question_variants": [
+      "销售额Top 10类目排行榜",
+      "哪些类目GMV最高，前十类目累计占比是多少",
+      "最畅销的商品类目排名与客单价评分表现"
+    ],
+    "intent": "category_top_gmv_pareto",
+    "tables": ["ads_category_metrics"],
+    "metrics": ["delivered_gmv_brl", "freight_ratio", "on_time_rate"],
+    "sql": "WITH ranked AS (\n    SELECT\n        category_cn,\n        category_en,\n        delivered_orders,\n        item_sold_cnt,\n        seller_cnt,\n        gmv_brl,\n        gmv_cny_live,\n        avg_price_brl,\n        median_price_brl,\n        freight_ratio,\n        on_time_rate,\n        avg_review_score,\n        ROUND(gmv_brl / NULLIF(SUM(gmv_brl) OVER (), 0), 4) AS gmv_share,\n        ROUND(\n            SUM(gmv_brl) OVER (ORDER BY gmv_brl DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)\n            / NULLIF(SUM(gmv_brl) OVER (), 0),\n            4\n        ) AS cumulative_gmv_share\n    FROM ads_category_metrics\n)\nSELECT *\nFROM ranked\nORDER BY gmv_brl DESC\nLIMIT 10",
+    "expected_notes": "使用窗口函数计算全类目 GMV 占比及累计帕累托贡献率，默认取销售额 Top 10 类目。",
+    "slot_hints": {"limit_slot": true, "category_slot": true}
+  },
+  {
+    "id": "G07",
+    "question": "排查运费占比最高的Top 10活跃商品类目（订单量>=100），评估物流成本痛点",
+    "question_variants": [
+      "哪些类目运费占比最高",
+      "物流成本最高的商品类目排名",
+      "查运费率偏高的类目和对应评分情况"
+    ],
+    "intent": "category_high_freight",
+    "tables": ["ads_category_metrics"],
+    "metrics": ["freight_ratio", "on_time_rate", "review_reputation"],
+    "sql": "SELECT\n    category_cn,\n    delivered_orders,\n    gmv_brl,\n    avg_price_brl,\n    median_price_brl,\n    freight_ratio,\n    on_time_rate,\n    avg_review_score\nFROM ads_category_metrics\nWHERE delivered_orders >= 100\nORDER BY freight_ratio DESC\nLIMIT 10",
+    "expected_notes": "过滤订单量 >= 100 避免小样本噪声，定位运费占比偏高、亟需包邮策略或区域分仓优化的商品类目。",
+    "slot_hints": {"limit_slot": true, "category_slot": true}
+  },
+  {
+    "id": "G08",
+    "question": "找出活跃类目中履约准时率最低或用户评分最低的风险类目Top 10",
+    "question_variants": [
+      "哪些类目准时率最差、差评最多",
+      "履约风险最高的商品类目排行",
+      "口碑最差和延迟率最高的类目是哪些"
+    ],
+    "intent": "category_fulfillment_risk",
+    "tables": ["ads_category_metrics"],
+    "metrics": ["on_time_rate", "review_reputation"],
+    "sql": "SELECT\n    category_cn,\n    delivered_orders,\n    seller_cnt,\n    gmv_brl,\n    on_time_rate,\n    avg_review_score,\n    freight_ratio\nFROM ads_category_metrics\nWHERE delivered_orders >= 100\nORDER BY on_time_rate ASC, avg_review_score ASC\nLIMIT 10",
+    "expected_notes": "在订单量 >= 100 的活跃类目中按准时率与评分升序排列，快速识别需要供应链和履约治理的痛点类目。",
+    "slot_hints": {"limit_slot": true, "category_slot": true}
+  },
+  {
+    "id": "G09",
+    "question": "分析各主支付方式的已送达订单量、占比、有效成交额与客单价",
+    "question_variants": [
+      "信用卡、Boleto、代金券等支付方式占比是多少",
+      "按支付方式统计订单数、GMV和客单价",
+      "不同支付渠道的成交表现对比"
+    ],
+    "intent": "payment_type_analysis",
+    "tables": ["dwd_order_wide"],
+    "metrics": ["delivered_gmv_brl", "aov_brl"],
+    "sql": "WITH pay_agg AS (\n    SELECT\n        primary_payment_type,\n        COUNT(*) AS delivered_orders,\n        ROUND(SUM(payment_brl), 2) AS delivered_gmv_brl,\n        ROUND(SUM(payment_cny_live), 2) AS delivered_gmv_cny_live,\n        ROUND(AVG(payment_brl), 2) AS aov_brl,\n        ROUND(AVG(payment_cnt), 2) AS avg_payment_splits\n    FROM dwd_order_wide\n    WHERE order_status = 'delivered'\n    GROUP BY primary_payment_type\n)\nSELECT\n    primary_payment_type,\n    delivered_orders,\n    ROUND(delivered_orders * 1.0 / NULLIF(SUM(delivered_orders) OVER (), 0), 4) AS order_share,\n    delivered_gmv_brl,\n    ROUND(delivered_gmv_brl / NULLIF(SUM(delivered_gmv_brl) OVER (), 0), 4) AS gmv_share,\n    delivered_gmv_cny_live,\n    aov_brl,\n    avg_payment_splits\nFROM pay_agg\nORDER BY delivered_gmv_brl DESC\nLIMIT 10",
+    "expected_notes": "基于 1 行 1 单的 dwd_order_wide 按主支付方式聚合，避免直接联 ods_order_payments 造成的拆分支付行膨胀。",
+    "slot_hints": {"limit_slot": true, "year_slot": true, "state_slot": true}
+  },
+  {
+    "id": "G10",
+    "question": "按买家所在州统计订单量、有效GMV、运费占比、平均送达天数和履约准时率Top 10州",
+    "question_variants": [
+      "各州订单量、销售额和物流准时率对比",
+      "SP、RJ、MG 等巴西各州的成交与履约表现",
+      "哪个州的运费占比最高、配送最慢"
+    ],
+    "intent": "customer_state_performance",
+    "tables": ["dwd_order_wide"],
+    "metrics": ["delivered_gmv_brl", "freight_ratio", "on_time_rate", "avg_delivery_days"],
+    "sql": "SELECT\n    customer_state,\n    COUNT(*) AS delivered_orders,\n    COUNT(DISTINCT customer_unique_id) AS unique_buyers,\n    ROUND(SUM(payment_brl), 2) AS delivered_gmv_brl,\n    ROUND(SUM(payment_cny_live), 2) AS delivered_gmv_cny_live,\n    ROUND(SUM(freight_brl) / NULLIF(SUM(item_price_brl + freight_brl), 0), 4) AS freight_ratio,\n    ROUND(AVG(CASE WHEN is_fulfillment_time_valid = 1 THEN delivery_days END), 2) AS avg_delivery_days,\n    ROUND(AVG(CASE WHEN is_fulfillment_time_valid = 1 THEN 1.0 - is_late_delivery END), 4) AS on_time_rate,\n    ROUND(AVG(review_score), 3) AS avg_review_score\nFROM dwd_order_wide\nWHERE order_status = 'delivered'\nGROUP BY customer_state\nORDER BY delivered_gmv_brl DESC\nLIMIT 10",
+    "expected_notes": "按买家所在州聚合，严格限定 order_status='delivered' 与 is_fulfillment_time_valid=1，展示巴西区域物流分化。",
+    "slot_hints": {"limit_slot": true, "state_slot": true, "year_slot": true}
+  },
+  {
+    "id": "G11",
+    "question": "查询核心消费大州（SP/RJ/MG/RS/PR）内销售额排名前3的热销类目（分组排名）",
+    "question_variants": [
+      "每个州卖得最好的前3个类目是什么",
+      "按买家所在州分组统计Top 3类目销售额",
+      "各州热销类目DENSE_RANK排名"
+    ],
+    "intent": "state_top_categories_window",
+    "tables": ["dwd_order_item_wide"],
+    "metrics": ["delivered_gmv_brl", "delivered_item_price_brl"],
+    "sql": "WITH state_cat AS (\n    SELECT\n        customer_state,\n        category_cn,\n        COUNT(DISTINCT order_id) AS delivered_orders,\n        COUNT(*) AS item_sold_cnt,\n        ROUND(SUM(price_brl), 2) AS item_gmv_brl,\n        ROUND(SUM(price_cny_live), 2) AS item_gmv_cny_live\n    FROM dwd_order_item_wide\n    WHERE order_status = 'delivered'\n      AND customer_state IN ('SP', 'RJ', 'MG', 'RS', 'PR')\n    GROUP BY customer_state, category_cn\n),\nranked AS (\n    SELECT\n        *,\n        DENSE_RANK() OVER (PARTITION BY customer_state ORDER BY item_gmv_brl DESC) AS rk\n    FROM state_cat\n)\nSELECT\n    customer_state,\n    rk,\n    category_cn,\n    delivered_orders,\n    item_sold_cnt,\n    item_gmv_brl,\n    item_gmv_cny_live\nFROM ranked\nWHERE rk <= 3\nORDER BY customer_state ASC, rk ASC\nLIMIT 30",
+    "expected_notes": "在 dwd_order_item_wide 上用 COUNT(DISTINCT order_id) 防明细行重复计数，并用 DENSE_RANK() 实现分组 Top-N。",
+    "slot_hints": {"limit_slot": true, "state_slot": true}
+  },
+  {
+    "id": "G12",
+    "question": "统计B端商家五档分层的商家数量、人数占比、总GMV与GMV占比及平均履约评分",
+    "question_variants": [
+      "商家分层分布情况是怎样的",
+      "S/A/B/C/D 五档商家各自有多少家，贡献了多少GMV",
+      "各层级商家的平均准时率、价格力指数和综合潜力分对比"
+    ],
+    "intent": "merchant_tier_distribution",
+    "tables": ["ads_merchant_health"],
+    "metrics": ["merchant_tier", "merchant_price_index", "merchant_growth_potential_score", "on_time_rate"],
+    "sql": "WITH tier_agg AS (\n    SELECT\n        merchant_tier,\n        COUNT(*) AS seller_cnt,\n        SUM(delivered_orders) AS total_delivered_orders,\n        ROUND(SUM(gmv_brl), 2) AS total_gmv_brl,\n        ROUND(SUM(gmv_cny_live), 2) AS total_gmv_cny_live,\n        ROUND(AVG(price_index), 3) AS avg_price_index,\n        ROUND(AVG(on_time_rate), 4) AS avg_on_time_rate,\n        ROUND(AVG(avg_review_score), 3) AS avg_review_score,\n        ROUND(AVG(growth_potential_score), 2) AS avg_growth_score\n    FROM ads_merchant_health\n    GROUP BY merchant_tier\n)\nSELECT\n    merchant_tier,\n    seller_cnt,\n    ROUND(seller_cnt * 1.0 / NULLIF(SUM(seller_cnt) OVER (), 0), 4) AS seller_share,\n    total_delivered_orders,\n    total_gmv_brl,\n    ROUND(total_gmv_brl / NULLIF(SUM(total_gmv_brl) OVER (), 0), 4) AS gmv_share,\n    total_gmv_cny_live,\n    avg_price_index,\n    avg_on_time_rate,\n    avg_review_score,\n    avg_growth_score\nFROM tier_agg\nORDER BY merchant_tier ASC\nLIMIT 10",
+    "expected_notes": "全局视角拆解 S/A/B/C/D 五档 B 端商家的结构占比与健康度差异，直接支撑商家增长与治理策略。",
+    "slot_hints": {"state_slot": true, "category_slot": true}
+  },
+  {
+    "id": "G13",
+    "question": "筛选A档高潜待扶持商家中综合增长潜力分最高的Top 15扶持名单",
+    "question_variants": [
+      "哪些A_高潜待扶持商家最值得流量扶持",
+      "高潜商家榜单前15名",
+      "找出高履约、高口碑且价格力强的潜力商家名单"
+    ],
+    "intent": "merchant_tier_a_top",
+    "tables": ["ads_merchant_health"],
+    "metrics": ["merchant_tier", "merchant_growth_potential_score", "merchant_price_index"],
+    "sql": "SELECT\n    seller_id,\n    seller_state,\n    seller_city,\n    primary_category_cn,\n    merchant_tier,\n    delivered_orders,\n    gmv_brl,\n    gmv_cny_live,\n    price_index,\n    on_time_rate,\n    avg_review_score,\n    repeat_buyer_rate,\n    growth_potential_score\nFROM ads_merchant_health\nWHERE merchant_tier = 'A_高潜待扶持'\nORDER BY growth_potential_score DESC, gmv_brl DESC\nLIMIT 15",
+    "expected_notes": "精准定位 A_高潜待扶持 优质腰部商家，按三维综合增长潜力分与成交额降序输出流量激励白名单。",
+    "slot_hints": {"limit_slot": true, "tier_slot": true, "state_slot": true, "category_slot": true}
+  },
+  {
+    "id": "G14",
+    "question": "排查C档履约风险预警商家中GMV最高的Top 15重点整改名单",
+    "question_variants": [
+      "哪些高销售额商家存在履约风险和差评预警",
+      "C_履约风险预警商家排名前15",
+      "需要重点治理的延迟率高、差评率高的大卖家名单"
+    ],
+    "intent": "merchant_tier_c_risk",
+    "tables": ["ads_merchant_health"],
+    "metrics": ["merchant_tier", "on_time_rate", "review_reputation"],
+    "sql": "SELECT\n    seller_id,\n    seller_state,\n    primary_category_cn,\n    merchant_tier,\n    delivered_orders,\n    gmv_brl,\n    avg_delivery_days,\n    on_time_rate,\n    avg_review_score,\n    low_score_rate,\n    fulfillment_score,\n    growth_potential_score\nFROM ads_merchant_health\nWHERE merchant_tier = 'C_履约风险预警'\nORDER BY gmv_brl DESC, low_score_rate DESC\nLIMIT 15",
+    "expected_notes": "对 C_履约风险预警 商家按 GMV 降序优先排查，优先治理体量大但准时率 <85% 或差评率 >20% 的风险大盘卖家。",
+    "slot_hints": {"limit_slot": true, "tier_slot": true, "state_slot": true, "category_slot": true}
+  },
+  {
+    "id": "G15",
+    "question": "筛选B档价格虚高待调价商家中价格力指数偏高且有一定销量的Top 15调价建议名单",
+    "question_variants": [
+      "哪些商家价格虚高需要引导调价",
+      "B_价格虚高待调价商家榜单",
+      "查看 price_index 高于类目中位价的待调价商家"
+    ],
+    "intent": "merchant_tier_b_pricing",
+    "tables": ["ads_merchant_health"],
+    "metrics": ["merchant_tier", "merchant_price_index"],
+    "sql": "SELECT\n    seller_id,\n    seller_state,\n    primary_category_cn,\n    merchant_tier,\n    delivered_orders,\n    gmv_brl,\n    avg_price_brl,\n    category_median_price_brl,\n    price_index,\n    on_time_rate,\n    avg_review_score,\n    price_power_score\nFROM ads_merchant_health\nWHERE merchant_tier = 'B_价格虚高待调价'\n  AND price_index > 1.35\nORDER BY gmv_brl DESC, price_index DESC\nLIMIT 15",
+    "expected_notes": "基于纯商品价格力指数（剔除运费）识别履约尚可但定价显著高于主营类目中位价的 B 档商家，辅助运营发放满减或阶梯调价建议。",
+    "slot_hints": {"limit_slot": true, "tier_slot": true, "state_slot": true, "category_slot": true}
+  },
+  {
+    "id": "G16",
+    "question": "在核心主营类目下分别找出综合增长潜力分排名前2的标杆或高潜商家（窗口分组排名）",
+    "question_variants": [
+      "每个主营类目综合分Top 2优质商家是谁",
+      "按主营类目分组排名S档和A档头部潜力商家",
+      "各类目代表性优质商家RANK榜单"
+    ],
+    "intent": "category_top_merchants_window",
+    "tables": ["ads_merchant_health"],
+    "metrics": ["merchant_tier", "merchant_growth_potential_score"],
+    "sql": "WITH qualified AS (\n    SELECT\n        primary_category_cn,\n        seller_id,\n        seller_state,\n        merchant_tier,\n        delivered_orders,\n        gmv_brl,\n        price_index,\n        on_time_rate,\n        avg_review_score,\n        growth_potential_score,\n        RANK() OVER (\n            PARTITION BY primary_category_cn\n            ORDER BY growth_potential_score DESC, gmv_brl DESC\n        ) AS cat_rk\n    FROM ads_merchant_health\n    WHERE merchant_tier IN ('S_头部标杆', 'A_高潜待扶持')\n      AND delivered_orders >= 20\n)\nSELECT\n    primary_category_cn,\n    cat_rk,\n    seller_id,\n    seller_state,\n    merchant_tier,\n    delivered_orders,\n    gmv_brl,\n    price_index,\n    on_time_rate,\n    avg_review_score,\n    growth_potential_score\nFROM qualified\nWHERE cat_rk <= 2\nORDER BY gmv_brl DESC\nLIMIT 30",
+    "expected_notes": "使用 RANK() OVER (PARTITION BY primary_category_cn ...) 从 S/A 档优质商家中挑选各类目 Top 2 标杆案例。",
+    "slot_hints": {"limit_slot": true, "category_slot": true, "state_slot": true}
+  },
+  {
+    "id": "G17",
+    "question": "按卖家所在州统计商家总数、S/A档优质商家占比、总GMV和平均履约准时率Top 10州",
+    "question_variants": [
+      "各州B端卖家分布和优质商家比例",
+      "哪个州的商家最多、GMV最高、S档和A档占比最高",
+      "按seller_state汇总商家健康度指标"
+    ],
+    "intent": "seller_state_distribution",
+    "tables": ["ads_merchant_health"],
+    "metrics": ["merchant_tier", "on_time_rate", "merchant_growth_potential_score"],
+    "sql": "SELECT\n    seller_state,\n    COUNT(*) AS seller_cnt,\n    SUM(CASE WHEN merchant_tier IN ('S_头部标杆', 'A_高潜待扶持') THEN 1 ELSE 0 END) AS sa_seller_cnt,\n    ROUND(\n        SUM(CASE WHEN merchant_tier IN ('S_头部标杆', 'A_高潜待扶持') THEN 1.0 ELSE 0.0 END) / NULLIF(COUNT(*), 0),\n        4\n    ) AS sa_seller_ratio,\n    SUM(delivered_orders) AS total_orders,\n    ROUND(SUM(gmv_brl), 2) AS total_gmv_brl,\n    ROUND(AVG(on_time_rate), 4) AS avg_on_time_rate,\n    ROUND(AVG(growth_potential_score), 2) AS avg_growth_score\nFROM ads_merchant_health\nGROUP BY seller_state\nORDER BY total_gmv_brl DESC\nLIMIT 10",
+    "expected_notes": "从供给侧（卖家所在州）评估 B 端供给集中度与区域优质商家占比，为区域招商提供决策依据。",
+    "slot_hints": {"limit_slot": true, "state_slot": true}
+  },
+  {
+    "id": "G18",
+    "question": "对比同州发货与跨州发货的商品履约时长、准时率、运费占比和平均评分",
+    "question_variants": [
+      "同州配送和跨州配送的物流时效、运费差距有多大",
+      "跨州发货对准时率和差评率的影响分析",
+      "seller_state 和 customer_state 相同与不同时的履约对比"
+    ],
+    "intent": "cross_state_fulfillment_compare",
+    "tables": ["dwd_order_item_wide"],
+    "metrics": ["freight_ratio", "on_time_rate", "avg_delivery_days", "review_reputation"],
+    "sql": "SELECT\n    CASE WHEN seller_state = customer_state THEN '同州发货' ELSE '跨州发货' END AS shipping_scope,\n    COUNT(*) AS item_cnt,\n    COUNT(DISTINCT order_id) AS order_cnt,\n    ROUND(SUM(price_brl), 2) AS total_price_brl,\n    ROUND(SUM(freight_brl), 2) AS total_freight_brl,\n    ROUND(SUM(freight_brl) / NULLIF(SUM(price_brl + freight_brl), 0), 4) AS freight_ratio,\n    ROUND(AVG(CASE WHEN is_fulfillment_time_valid = 1 THEN delivery_days END), 2) AS avg_delivery_days,\n    ROUND(AVG(CASE WHEN is_fulfillment_time_valid = 1 THEN 1.0 - is_late_delivery END), 4) AS on_time_rate,\n    ROUND(AVG(review_score), 3) AS avg_review_score\nFROM dwd_order_item_wide\nWHERE order_status = 'delivered'\n  AND seller_state IS NOT NULL\n  AND customer_state IS NOT NULL\nGROUP BY 1\nORDER BY item_cnt DESC\nLIMIT 10",
+    "expected_notes": "量化巴西电商同州 vs 跨州发货在运费占比、配送天数、准时率与评分上的结构性差异，为区域仓配与本地流量匹配提供量化证据。",
+    "slot_hints": {"year_slot": true, "category_slot": true}
+  },
+  {
+    "id": "G19",
+    "question": "基于自然人customer_unique_id统计新客（1单）与复购老客（>=2单）的人数、订单数和GMV贡献占比",
+    "question_variants": [
+      "复购用户贡献了多少订单和GMV",
+      "按自然人下单次数拆分首购买家与复购买家的成交占比",
+      "全平台历史累计自然人复购率及老客客单价分析"
+    ],
+    "intent": "buyer_repeat_contribution",
+    "tables": ["dwd_order_wide"],
+    "metrics": ["repeat_purchase_rate", "delivered_gmv_brl", "aov_brl"],
+    "sql": "WITH buyer_stats AS (\n    SELECT\n        customer_unique_id,\n        COUNT(*) AS delivered_orders,\n        SUM(payment_brl) AS buyer_gmv_brl\n    FROM dwd_order_wide\n    WHERE order_status = 'delivered'\n    GROUP BY customer_unique_id\n),\nsegmented AS (\n    SELECT\n        CASE WHEN delivered_orders >= 2 THEN '复购老客(>=2单)' ELSE '单次买家(1单)' END AS buyer_segment,\n        COUNT(*) AS buyer_cnt,\n        SUM(delivered_orders) AS total_orders,\n        ROUND(SUM(buyer_gmv_brl), 2) AS total_gmv_brl\n    FROM buyer_stats\n    GROUP BY 1\n)\nSELECT\n    buyer_segment,\n    buyer_cnt,\n    ROUND(buyer_cnt * 1.0 / NULLIF(SUM(buyer_cnt) OVER (), 0), 4) AS buyer_share,\n    total_orders,\n    ROUND(total_orders * 1.0 / NULLIF(SUM(total_orders) OVER (), 0), 4) AS order_share,\n    total_gmv_brl,\n    ROUND(total_gmv_brl / NULLIF(SUM(total_gmv_brl) OVER (), 0), 4) AS gmv_share,\n    ROUND(total_gmv_brl / NULLIF(total_orders, 0), 2) AS aov_brl\nFROM segmented\nORDER BY buyer_cnt DESC\nLIMIT 10",
+    "expected_notes": "严格按 customer_unique_id 聚合统计真实自然人复购占比和 GMV 贡献，规避 customer_id 订单级陷阱。",
+    "slot_hints": {"year_slot": true, "state_slot": true}
+  },
+  {
+    "id": "G20",
+    "question": "查询外部采集的实时汇率与2016-2018历史锚点汇率明细及双口径BRL对CNY差幅",
+    "question_variants": [
+      "当前的实时汇率和历史汇率分别是多少",
+      "查询ods_crawled_fx_rates表中的所有汇率配置和抓取来源",
+      "BRL转CNY实时汇率和历史锚点汇率差多少"
+    ],
+    "intent": "fx_rates_query",
+    "tables": ["ods_crawled_fx_rates"],
+    "metrics": ["dual_fx_cny_conversion"],
+    "sql": "SELECT\n    rate_code,\n    base_currency,\n    quote_currency,\n    ROUND(rate, 4) AS rate,\n    rate_type,\n    source,\n    fetched_at_utc\nFROM ods_crawled_fx_rates\nORDER BY rate_type ASC, rate_code ASC\nLIMIT 50",
+    "expected_notes": "直接审计双口径汇率维表，确认实时汇率（live）与历史交易期锚点（historical_anchor）的汇率数值、数据源及 UTC 更新时间。",
+    "slot_hints": {"limit_slot": true}
+  },
+  {
+    "id": "G21",
+    "question": "统计外部爬取电商商品行情按星级分组的商品数量、在库率、外币均价与人民币均价",
+    "question_variants": [
+      "爬虫抓取的外部商品行情按评分星级分布情况",
+      "外部爬取商品的平均价格CNY、库存比例和星级统计",
+      "汇总ods_crawled_market_products的价格带与星级分布"
+    ],
+    "intent": "crawled_market_rating_summary",
+    "tables": ["ods_crawled_market_products"],
+    "metrics": ["crawled_market_benchmark"],
+    "sql": "SELECT\n    rating,\n    currency,\n    COUNT(*) AS product_cnt,\n    SUM(CASE WHEN in_stock THEN 1 ELSE 0 END) AS in_stock_cnt,\n    ROUND(AVG(CASE WHEN in_stock THEN 1.0 ELSE 0.0 END), 4) AS in_stock_rate,\n    ROUND(MIN(price_cny), 2) AS min_price_cny,\n    ROUND(AVG(price_cny), 2) AS avg_price_cny,\n    ROUND(MAX(price_cny), 2) AS max_price_cny,\n    ROUND(AVG(price_raw), 2) AS avg_price_raw\nFROM ods_crawled_market_products\nGROUP BY rating, currency\nORDER BY rating DESC\nLIMIT 20",
+    "expected_notes": "汇总外部合规爬取商品行情的星级分布、在库率及实时换算人民币价格区间。",
+    "slot_hints": {"limit_slot": true}
+  },
+  {
+    "id": "G22",
+    "question": "筛选外部爬取行情中4星及以上且在库的高性价比商品Top 15（按人民币价格升序）并附采集汇率参考",
+    "question_variants": [
+      "外部爬取商品里评分最高且最便宜的在库商品有哪些",
+      "查看爬虫采集的4-5星高性价比外部商品前15名",
+      "查询ods_crawled_market_products高星级低价在库榜单"
+    ],
+    "intent": "crawled_market_top_value",
+    "tables": ["ods_crawled_market_products", "ods_crawled_fx_rates"],
+    "metrics": ["crawled_market_benchmark", "dual_fx_cny_conversion"],
+    "sql": "WITH fx_ref AS (\n    SELECT\n        MAX(CASE WHEN rate_code = 'GBP_TO_CNY_LIVE' THEN rate END) AS gbp_to_cny_rate,\n        MAX(CASE WHEN rate_code = 'GBP_TO_CNY_LIVE' THEN source END) AS fx_source\n    FROM ods_crawled_fx_rates\n)\nSELECT\n    m.product_key,\n    m.title,\n    m.rating,\n    m.currency,\n    m.price_raw,\n    m.price_cny,\n    m.in_stock,\n    m.page_num,\n    ROUND(f.gbp_to_cny_rate, 4) AS ref_gbp_to_cny_rate,\n    f.fx_source,\n    m.last_updated_utc\nFROM ods_crawled_market_products m\nCROSS JOIN fx_ref f\nWHERE m.in_stock = TRUE\n  AND m.rating >= 4\nORDER BY m.price_cny ASC, m.rating DESC\nLIMIT 15",
+    "expected_notes": "将外部行情表与经单行聚合的实时 GBP->CNY 汇率参考标量安全 CROSS JOIN（无扇出），按人民币价格升序输出高评分在库商品。",
+    "slot_hints": {"limit_slot": true}
+  }
+]
